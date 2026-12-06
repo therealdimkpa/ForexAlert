@@ -1,9 +1,11 @@
-# this fetches data from REST API
+"""Market data client for normalizing symbols and fetching OHLCV snapshots via yfinance."""
 
+# Standard library imports for async thread execution, immutable value objects, and UTC timestamps.
 import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+# Third-party libraries for tabular candle manipulation and Yahoo Finance market queries.
 import pandas as pd
 import yfinance as yf
 
@@ -14,6 +16,8 @@ class MarketDataError(RuntimeError):
 
 @dataclass(frozen=True)
 class MarketSnapshot:
+    """Immutable point-in-time market reading with normalized candle history."""
+
     symbol: str
     yf_symbol: str
     interval: str
@@ -22,20 +26,25 @@ class MarketSnapshot:
     candles: pd.DataFrame
 
 
+# Supported crypto base tickers mapped to Yahoo Finance USD pairs when no quote is specified.
 _CRYPTO_BASES = {"BTC", "ETH", "SOL"}
 
 
 def normalize_symbol(symbol: str) -> str:
+    """Convert user-facing asset symbols (crypto, forex, or tickers) into yfinance format."""
     cleaned = symbol.strip().upper()
     if not cleaned:
         raise MarketDataError("Symbol cannot be empty.")
 
+    # Preserve symbols that are already formatted for Yahoo Finance (e.g., EURUSD=X, BTC-USD).
     if cleaned.endswith("=X") or cleaned.endswith("-USD"):
         return cleaned
 
+    # Bare crypto tickers like BTC -> BTC-USD.
     if cleaned in _CRYPTO_BASES:
         return f"{cleaned}-USD"
 
+    # Handle delimited pairs such as BTC/USD, EUR-USD, or EUR_GBP.
     for sep in ("/", "-", "_"):
         if sep in cleaned:
             parts = [p.strip() for p in cleaned.split(sep) if p.strip()]
@@ -50,11 +59,13 @@ def normalize_symbol(symbol: str) -> str:
                     )
                 return f"{base}-USD"
 
+            # Standard 3+3 currency codes map to Yahoo Finance forex suffix "=X".
             if len(base) == 3 and len(quote) == 3:
                 return f"{base}{quote}=X"
 
             raise MarketDataError(f"Invalid pair format: {symbol!r}")
 
+    # Handle compact 6-letter pairs without separators (e.g., EURUSD or BTCUSD).
     if len(cleaned) == 6 and cleaned.isalpha():
         base, quote = cleaned[:3], cleaned[3:]
         if base in _CRYPTO_BASES:
@@ -65,14 +76,18 @@ def normalize_symbol(symbol: str) -> str:
             return f"{base}-USD"
         return f"{cleaned}=X"
 
+    # Fall back to the cleaned string for equities/ETFs/indices that yfinance accepts directly.
     return cleaned
 
 
 def _normalize_candles(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """Standardize column names, drop invalid OHLC rows, align index to UTC, and sort by time."""
     if raw_df is None or raw_df.empty:
         raise MarketDataError("Candle DataFrame is empty.")
 
     df = raw_df.copy()
+
+    # Flatten MultiIndex columns produced when yfinance returns ticker/field levels.
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
@@ -81,13 +96,16 @@ def _normalize_candles(raw_df: pd.DataFrame) -> pd.DataFrame:
     if not required.issubset(df.columns):
         raise MarketDataError(f"Missing OHLC columns in candle data: {sorted(df.columns)}")
 
+    # Ensure volume always exists even if an instrument omits volume data.
     if "volume" not in df.columns:
         df["volume"] = 0.0
 
+    # Keep only standard OHLCV columns and remove incomplete OHLC bars.
     df = df[["open", "high", "low", "close", "volume"]].dropna(subset=["open", "high", "low", "close"])
     if df.empty:
         raise MarketDataError("No valid OHLC rows after dropping NaNs.")
 
+    # Normalize timestamps to timezone-aware UTC so downstream comparisons stay consistent.
     if df.index.tz is None:
         df.index = df.index.tz_localize(timezone.utc)
     else:
@@ -101,11 +119,14 @@ def fetch_snapshot(
     period: str = "1d",
     interval: str = "1m",
 ) -> MarketSnapshot:
+    """Synchronously fetch and normalize a MarketSnapshot for a symbol."""
     raw_symbol = symbol.strip().upper()
     yf_symbol = normalize_symbol(raw_symbol)
     try:
         ticker = yf.Ticker(yf_symbol)
         raw_hist = ticker.history(period=period, interval=interval)
+
+        # Fall back to a 5-day / 15-minute window when 1m intraday data is empty or unavailable.
         if (raw_hist is None or raw_hist.empty) and interval == "1m":
             interval = "15m"
             period = "5d"
@@ -133,4 +154,5 @@ async def fetch_snapshot_async(
     period: str = "1d",
     interval: str = "1m",
 ) -> MarketSnapshot:
+    """Run blocking yfinance calls in a worker thread so asyncio / Telegram polling stays responsive."""
     return await asyncio.to_thread(fetch_snapshot, symbol, period, interval)

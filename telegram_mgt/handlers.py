@@ -1,17 +1,23 @@
-# Handles add, delete and pause from Telegram chat
+"""Telegram command handlers for managing price alert rules and checking spot prices."""
+
+# Standard library and Telegram Bot API imports.
 import logging
 
 from telegram import Update
 from telegram.ext import ContextTypes  # type: ignore[import-not-found]
 
+# Application settings, market snapshot client, and SQLite rule persistence.
 from config import settings
 from market.client import MarketDataError, fetch_snapshot_async
 from storage.db import AlertDatabase
 
+# Module-level logger for unexpected errors in command handlers.
 logger = logging.getLogger(__name__)
+
 
 def _is_authorized(update: Update) -> bool:
     """Allow all users if ALLOWED_USER_ID is unset; otherwise match sender ID."""
+    # Open access when no restriction is configured in settings.
     if settings.allowed_user_id is None:
         return True
     user = update.effective_user
@@ -19,12 +25,14 @@ def _is_authorized(update: Update) -> bool:
 
 
 async def _reject_unauthorized(update: Update) -> None:
+    """Send a standard rejection reply when an unauthorized user invokes a command."""
     if update.effective_message:
         await update.effective_message.reply_text("You are not authorized to manage alert rules.")
 
 
 def _parse_add_args(args: list[str]) -> tuple[str, str, float, str | None, int, bool]:
     """Parse '/add EUR/USD above 1.1000 prior=below cooldown=60 once'."""
+    # Require at least <SYMBOL>, <direction>, and <target_price>.
     if len(args) < 3:
         raise ValueError(
             "Usage: /add <SYMBOL> <above|below> <PRICE> [prior=below|above] [cooldown=MINUTES] [once]"
@@ -35,6 +43,7 @@ def _parse_add_args(args: list[str]) -> tuple[str, str, float, str | None, int, 
     if direction not in ("above", "below"):
         raise ValueError("Direction must be 'above' or 'below'.")
 
+    # Parse and validate a positive numeric target price.
     try:
         target_price = float(args[2])
     except ValueError as exc:
@@ -42,10 +51,12 @@ def _parse_add_args(args: list[str]) -> tuple[str, str, float, str | None, int, 
     if target_price <= 0:
         raise ValueError("Target price must be greater than 0.")
 
+    # Default options for repeating rules with a 60-minute cooldown and no prior-side gate.
     require_prior_side: str | None = None
     cooldown_minutes = 60
     one_shot = False
 
+    # Parse optional trailing modifiers in any order.
     for token in args[3:]:
         part = token.strip().lower()
         if part == "once":
@@ -73,6 +84,7 @@ def make_handlers(db: AlertDatabase):
     """Create bound command handler coroutines sharing an AlertDatabase instance."""
 
     async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Send available bot commands and usage syntax."""
         if not _is_authorized(update):
             await _reject_unauthorized(update)
             return
@@ -88,6 +100,7 @@ def make_handlers(db: AlertDatabase):
         await update.effective_message.reply_text(msg)
 
     async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Validate arguments, insert a new alert rule into SQLite, and confirm creation."""
         if not _is_authorized(update):
             await _reject_unauthorized(update)
             return
@@ -98,6 +111,7 @@ def make_handlers(db: AlertDatabase):
             symbol, direction, target_price, prior_side, cooldown, one_shot = _parse_add_args(
                 context.args or []
             )
+            # Persist the new rule in the shared SQLite database instance.
             rule = db.add_rule(
                 symbol=symbol,
                 direction=direction,
@@ -117,6 +131,7 @@ def make_handlers(db: AlertDatabase):
         )
 
     async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """List all stored rules (both enabled and disabled) along with their latest price."""
         if not _is_authorized(update):
             await _reject_unauthorized(update)
             return
@@ -142,6 +157,7 @@ def make_handlers(db: AlertDatabase):
         await update.effective_message.reply_text("\n".join(lines))
 
     async def del_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Delete a rule by numeric ID and report whether it existed."""
         if not _is_authorized(update):
             await _reject_unauthorized(update)
             return
@@ -166,6 +182,7 @@ def make_handlers(db: AlertDatabase):
             await update.effective_message.reply_text(f"Rule #{rule_id} not found.")
 
     async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Fetch an immediate MarketSnapshot for a symbol and reply with the latest price."""
         if not update.effective_message:
             return
         if not _is_authorized(update):
@@ -181,6 +198,7 @@ def make_handlers(db: AlertDatabase):
 
         raw_symbol = args[0].strip().upper()
         try:
+            # Query market data asynchronously so polling stays responsive during network I/O.
             snapshot = await fetch_snapshot_async(raw_symbol)
         except MarketDataError as exc:
             await update.effective_message.reply_text(f"Could not fetch price for {raw_symbol}: {exc}")
@@ -195,8 +213,7 @@ def make_handlers(db: AlertDatabase):
             f"Interval: {snapshot.interval} | UTC: {snapshot.fetched_at:%Y-%m-%d %H:%M:%S}"
         )
 
-
-
+    # Map command names to coroutines for registration in main.py.
     return {
         "start": start_cmd,
         "add": add_cmd,
