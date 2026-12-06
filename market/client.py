@@ -2,122 +2,135 @@
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import pandas as pd
 import yfinance as yf
 
-REQUIRED_OHLCV = ("open", "high", "low", "close", "volume")
-
 
 class MarketDataError(RuntimeError):
-    """Raised when market data cannot be fetched or normalized."""
+    """Raised when market data cannot be fetched or normalized from yfinance."""
 
 
 @dataclass(frozen=True)
 class MarketSnapshot:
     symbol: str
     yf_symbol: str
+    interval: str
     latest_price: float
+    fetched_at: datetime
     candles: pd.DataFrame
 
 
+_CRYPTO_BASES = {"BTC", "ETH", "SOL"}
+
+
 def normalize_symbol(symbol: str) -> str:
-    """Convert user-friendly symbols like 'EUR/USD' or 'eurusd' into yfinance format."""
     cleaned = symbol.strip().upper()
     if not cleaned:
         raise MarketDataError("Symbol cannot be empty.")
 
-    if cleaned.endswith("=X"):
+    if cleaned.endswith("=X") or cleaned.endswith("-USD"):
         return cleaned
 
-    # Handle slash/dash/underscore forex pairs like EUR/USD or EUR_USD
+    if cleaned in _CRYPTO_BASES:
+        return f"{cleaned}-USD"
+
     for sep in ("/", "-", "_"):
         if sep in cleaned:
             parts = [p.strip() for p in cleaned.split(sep) if p.strip()]
-            if len(parts) == 2 and all(len(p) == 3 and p.isalpha() for p in parts):
-                return f"{parts[0]}{parts[1]}=X"
+            if len(parts) != 2 or not all(p.isalpha() for p in parts):
+                raise MarketDataError(f"Invalid pair format: {symbol!r}")
+
+            base, quote = parts
+            if base in _CRYPTO_BASES:
+                if quote != "USD":
+                    raise MarketDataError(
+                        f"Unsupported quote currency {quote!r} for crypto {base!r}; use USD."
+                    )
+                return f"{base}-USD"
+
+            if len(base) == 3 and len(quote) == 3:
+                return f"{base}{quote}=X"
+
             raise MarketDataError(f"Invalid pair format: {symbol!r}")
 
-    # Handle 6-letter forex tickers like EURUSD
     if len(cleaned) == 6 and cleaned.isalpha():
+        base, quote = cleaned[:3], cleaned[3:]
+        if base in _CRYPTO_BASES:
+            if quote != "USD":
+                raise MarketDataError(
+                    f"Unsupported quote currency {quote!r} for crypto {base!r}; use USD."
+                )
+            return f"{base}-USD"
         return f"{cleaned}=X"
 
-    # Otherwise treat as stock/index/other Yahoo ticker (e.g., AAPL, MSFT)
     return cleaned
 
 
-def _normalize_ohlcv_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Flatten MultiIndex columns if present and return clean lowercase OHLCV rows."""
-    if df is None or df.empty:
-        raise MarketDataError("Received empty candle data from yfinance.")
+def _normalize_candles(raw_df: pd.DataFrame) -> pd.DataFrame:
+    if raw_df is None or raw_df.empty:
+        raise MarketDataError("Candle DataFrame is empty.")
 
-    work = df.copy()
+    df = raw_df.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
 
-    # Flatten MultiIndex columns returned by newer yfinance versions
-    if isinstance(work.columns, pd.MultiIndex):
-        work.columns = work.columns.get_level_values(0)
+    df.columns = [str(col).strip().lower() for col in df.columns]
+    required = {"open", "high", "low", "close"}
+    if not required.issubset(df.columns):
+        raise MarketDataError(f"Missing OHLC columns in candle data: {sorted(df.columns)}")
 
-    work.columns = [str(col).strip().lower().replace(" ", "_") for col in work.columns]
+    if "volume" not in df.columns:
+        df["volume"] = 0.0
 
-    if "volume" not in work.columns:
-        work["volume"] = 0.0
+    df = df[["open", "high", "low", "close", "volume"]].dropna(subset=["open", "high", "low", "close"])
+    if df.empty:
+        raise MarketDataError("No valid OHLC rows after dropping NaNs.")
 
-    missing = [col for col in REQUIRED_OHLCV if col not in work.columns]
-    if missing:
-        raise MarketDataError(f"Missing OHLCV columns {missing}; got {list(work.columns)}")
+    if df.index.tz is None:
+        df.index = df.index.tz_localize(timezone.utc)
+    else:
+        df.index = df.index.tz_convert(timezone.utc)
 
-    work = work[list(REQUIRED_OHLCV)].dropna(subset=["open", "high", "low", "close"])
-    if work.empty:
-        raise MarketDataError("All OHLCV rows were NaN after cleaning.")
-
-    for col in REQUIRED_OHLCV:
-        work[col] = work[col].astype(float)
-
-    return work.sort_index()
+    return df.sort_index()
 
 
-class YFinanceClient:
-    """Fetches normalized OHLCV candles and latest prices for forex and stocks."""
+def fetch_snapshot(
+    symbol: str,
+    period: str = "1d",
+    interval: str = "1m",
+) -> MarketSnapshot:
+    raw_symbol = symbol.strip().upper()
+    yf_symbol = normalize_symbol(raw_symbol)
+    try:
+        ticker = yf.Ticker(yf_symbol)
+        raw_hist = ticker.history(period=period, interval=interval)
+        if (raw_hist is None or raw_hist.empty) and interval == "1m":
+            interval = "15m"
+            period = "5d"
+            raw_hist = ticker.history(period=period, interval=interval)
 
-    def __init__(self, default_period: str = "5d", default_interval: str = "15m") -> None:
-        self.default_period = default_period
-        self.default_interval = default_interval
-
-    def get_snapshot(
-        self,
-        symbol: str,
-        period: str | None = None,
-        interval: str | None = None,
-    ) -> MarketSnapshot:
-        yf_symbol = normalize_symbol(symbol)
-        use_period = period or self.default_period
-        use_interval = interval or self.default_interval
-
-        try:
-            ticker = yf.Ticker(yf_symbol)
-            raw_df = ticker.history(
-                period=use_period,
-                interval=use_interval,
-                auto_adjust=True,
-                actions=False,
-            )
-        except Exception as exc:
-            raise MarketDataError(f"yfinance request failed for {yf_symbol}: {exc}") from exc
-
-        candles = _normalize_ohlcv_dataframe(raw_df)
+        candles = _normalize_candles(raw_hist)
         latest_price = float(candles["close"].iloc[-1])
 
         return MarketSnapshot(
-            symbol=symbol.strip().upper(),
+            symbol=raw_symbol,
             yf_symbol=yf_symbol,
+            interval=interval,
             latest_price=latest_price,
+            fetched_at=datetime.now(timezone.utc),
             candles=candles,
         )
+    except MarketDataError:
+        raise
+    except Exception as exc:
+        raise MarketDataError(f"Failed to fetch snapshot for {yf_symbol}: {exc}") from exc
 
-    async def get_snapshot_async(
-        self,
-        symbol: str,
-        period: str | None = None,
-        interval: str | None = None,
-    ) -> MarketSnapshot:
-        return await asyncio.to_thread(self.get_snapshot, symbol, period, interval)
+
+async def fetch_snapshot_async(
+    symbol: str,
+    period: str = "1d",
+    interval: str = "1m",
+) -> MarketSnapshot:
+    return await asyncio.to_thread(fetch_snapshot, symbol, period, interval)

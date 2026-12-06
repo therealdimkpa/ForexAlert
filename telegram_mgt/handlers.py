@@ -1,11 +1,14 @@
 # Handles add, delete and pause from Telegram chat
+import logging
 
 from telegram import Update
 from telegram.ext import ContextTypes  # type: ignore[import-not-found]
 
 from config import settings
+from market.client import MarketDataError, fetch_snapshot_async
 from storage.db import AlertDatabase
 
+logger = logging.getLogger(__name__)
 
 def _is_authorized(update: Update) -> bool:
     """Allow all users if ALLOWED_USER_ID is unset; otherwise match sender ID."""
@@ -162,9 +165,42 @@ def make_handlers(db: AlertDatabase):
         else:
             await update.effective_message.reply_text(f"Rule #{rule_id} not found.")
 
+    async def price_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not update.effective_message:
+            return
+        if not _is_authorized(update):
+            await update.effective_message.reply_text("Unauthorized user.")
+            return
+
+        args = context.args or []
+        if len(args) != 1:
+            await update.effective_message.reply_text(
+                "Usage: /price <SYMBOL> (e.g., /price BTC/USD or /price EUR/USD)"
+            )
+            return
+
+        raw_symbol = args[0].strip().upper()
+        try:
+            snapshot = await fetch_snapshot_async(raw_symbol)
+        except MarketDataError as exc:
+            await update.effective_message.reply_text(f"Could not fetch price for {raw_symbol}: {exc}")
+            return
+        except Exception:
+            logger.exception("Unexpected error in /price for %s", raw_symbol)
+            await update.effective_message.reply_text(f"Unexpected error fetching price for {raw_symbol}.")
+            return
+
+        await update.effective_message.reply_text(
+            f"{snapshot.symbol} ({snapshot.yf_symbol}): {snapshot.latest_price:,.5f}\n"
+            f"Interval: {snapshot.interval} | UTC: {snapshot.fetched_at:%Y-%m-%d %H:%M:%S}"
+        )
+
+
+
     return {
         "start": start_cmd,
         "add": add_cmd,
         "list": list_cmd,
         "del": del_cmd,
+        "price": price_cmd,
     }

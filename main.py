@@ -1,6 +1,7 @@
 #main
 
 import logging
+from wsgiref import handlers
 
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
@@ -9,7 +10,7 @@ from telegram.request import HTTPXRequest
 from config import settings
 from jobs.scanner import run_price_scan
 from storage.db import AlertDatabase
-from telegram_ui.handlers import make_handlers
+from telegram_mgt.handlers import make_handlers
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -56,6 +57,7 @@ def main() -> None:
     app.add_handler(CommandHandler("add", handlers["add"]))
     app.add_handler(CommandHandler("list", handlers["list"]))
     app.add_handler(CommandHandler("del", handlers["del"]))
+    app.add_handler(CommandHandler("price", handlers["price"]))
     app.add_error_handler(_error_handler)
 
     if app.job_queue is None:
