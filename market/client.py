@@ -31,13 +31,14 @@ _CRYPTO_BASES = {"BTC", "ETH", "SOL"}
 
 
 def normalize_symbol(symbol: str) -> str:
-    """Convert user-facing asset symbols (crypto, forex, or tickers) into yfinance format."""
+    """Convert user-facing asset symbols (crypto, forex, commodities, or tickers) into yfinance format."""
     cleaned = symbol.strip().upper()
     if not cleaned:
         raise MarketDataError("Symbol cannot be empty.")
 
-    # Preserve symbols that are already formatted for Yahoo Finance (e.g., EURUSD=X, BTC-USD).
-    if cleaned.endswith("=X") or cleaned.endswith("-USD"):
+    # Treat Yahoo Finance suffixed symbols (e.g., GC=F for Gold, EURUSD=X) and -USD pairs
+    # as already normalized when '=' is the second-to-last character or '-USD' is at the end.
+    if (len(cleaned) >= 2 and cleaned[-2] == "=") or cleaned.endswith("-USD"):
         return cleaned
 
     # Bare crypto tickers like BTC -> BTC-USD.
@@ -78,7 +79,6 @@ def normalize_symbol(symbol: str) -> str:
 
     # Fall back to the cleaned string for equities/ETFs/indices that yfinance accepts directly.
     return cleaned
-
 
 def _normalize_candles(raw_df: pd.DataFrame) -> pd.DataFrame:
     """Standardize column names, drop invalid OHLC rows, align index to UTC, and sort by time."""

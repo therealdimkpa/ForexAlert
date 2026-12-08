@@ -95,3 +95,8 @@ async def run_price_scan(context: ContextTypes.DEFAULT_TYPE, db: AlertDatabase) 
                 one_shot=rule.one_shot,
                 triggered_at=now_utc,
             )
+            
+# Delete the rule only after Telegram confirms delivery so failed sends can retry.
+            deleted = db.delete_rule(rule.rule_id)
+            if not deleted:
+                logger.warning("Rule #%s was already removed before post-alert deletion", rule.rule_id)            
