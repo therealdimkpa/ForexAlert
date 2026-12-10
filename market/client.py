@@ -3,11 +3,22 @@
 # Standard library imports for async thread execution, immutable value objects, and UTC timestamps.
 import asyncio
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # Third-party libraries for tabular candle manipulation and Yahoo Finance market queries.
 import pandas as pd
 import yfinance as yf
+
+_TF_DELTAS = {
+    "15m": timedelta(minutes=15),
+    "30m": timedelta(minutes=30),
+    "1h": timedelta(hours=1),
+    "4h": timedelta(hours=4),
+    "1d": timedelta(days=1),
+}
+
+# Supported crypto base tickers mapped to Yahoo Finance USD pairs when no quote is specified.
+_CRYPTO_BASES = {"BTC", "ETH", "SOL"}
 
 
 class MarketDataError(RuntimeError):
@@ -24,10 +35,6 @@ class MarketSnapshot:
     latest_price: float
     fetched_at: datetime
     candles: pd.DataFrame
-
-
-# Supported crypto base tickers mapped to Yahoo Finance USD pairs when no quote is specified.
-_CRYPTO_BASES = {"BTC", "ETH", "SOL"}
 
 
 def normalize_symbol(symbol: str) -> str:
@@ -79,6 +86,7 @@ def normalize_symbol(symbol: str) -> str:
 
     # Fall back to the cleaned string for equities/ETFs/indices that yfinance accepts directly.
     return cleaned
+
 
 def _normalize_candles(raw_df: pd.DataFrame) -> pd.DataFrame:
     """Standardize column names, drop invalid OHLC rows, align index to UTC, and sort by time."""
@@ -156,3 +164,45 @@ async def fetch_snapshot_async(
 ) -> MarketSnapshot:
     """Run blocking yfinance calls in a worker thread so asyncio / Telegram polling stays responsive."""
     return await asyncio.to_thread(fetch_snapshot, symbol, period, interval)
+
+
+def get_latest_closed_candle(
+    df: pd.DataFrame,
+    timeframe: str,
+    now_utc: datetime | None = None,
+) -> tuple[datetime, float] | None:
+    """Return (candle_close_utc, close_price) for the most recent completed candle, or None."""
+    if df is None or df.empty or timeframe not in _TF_DELTAS:
+        return None
+
+    now = now_utc or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+
+    idx = pd.to_datetime(df.index, utc=True)
+    work = df.copy()
+    work.index = idx
+    work = work.sort_index()
+
+    # Lowercase column names to match _normalize_candles output safely.
+    work.columns = [str(col).strip().lower() for col in work.columns]
+    if "close" not in work.columns:
+        return None
+
+    # Aggregate hourly bars into 4h OHLC bars when evaluating 4h closes.
+    if timeframe == "4h":
+        agg_map: dict[str, str] = {"close": "last"}
+        for col in ("open", "high", "low", "volume"):
+            if col in work.columns:
+                agg_map[col] = "first" if col == "open" else ("max" if col == "high" else ("min" if col == "low" else "sum"))
+        work = work.resample("4h", label="left", closed="left").agg(agg_map).dropna(subset=["close"])
+
+    step = _TF_DELTAS[timeframe]
+
+    # Walk backward from newest bar and pick the first bar whose close time has passed.
+    for bar_start, row in reversed(list(work.iterrows())):
+        bar_end = bar_start.to_pydatetime() + step
+        if bar_end <= now:
+            return bar_end, float(row["close"])
+
+    return None
