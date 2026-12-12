@@ -1,8 +1,10 @@
 """HTML message formatting helpers for Telegram bot replies and alerts."""
 
+from __future__ import annotations
+
 import html
 from datetime import datetime, timezone
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 from market.evaluator import PriceRule
 
@@ -22,16 +24,63 @@ def format_error(message: str) -> str:
 
 
 def format_help() -> str:
-    """Format available bot commands and natural-language usage syntax."""
+    """Format detailed usage instructions and examples for all bot commands."""
     return (
-        "🤖 <b>Price Alert Bot Commands</b>\n"
+        "🤖 <b>Forex &amp; Market Alert Bot Guide</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        "• <code>/add &lt;SYMBOL&gt; &lt;above|below&gt; &lt;PRICE&gt; [at &lt;TF&gt; close] [prior=below|above] [cooldown=MIN] [once]</code>\n"
-        "• <code>/list</code> — Show all alert rules\n"
-        "• <code>/del &lt;ID&gt;</code> — Delete a rule by ID\n"
-        "• <code>/price &lt;SYMBOL&gt;</code> — Check latest market quote\n"
-        "• Or type naturally: <i>gold below 3715 at 30min close</i>"
+        "<b>1. Price Alerts</b>\n"
+        "• <code>/add &lt;SYMBOL&gt; &lt;above|below&gt; &lt;PRICE&gt; [at &lt;TF&gt; close] [prior=above|below] [cooldown=MIN] [once]</code>\n"
+        "  <i>Example:</i> <code>/add GOLD below 3715 at 30min close once</code>\n"
+        "• <code>/list</code> — View all price rules and last scanned prices\n"
+        "• <code>/del &lt;ID&gt;</code> — Delete a price rule by ID\n"
+        "• <code>/price &lt;SYMBOL&gt;</code> — Fetch current spot price (e.g., <code>/price EURUSD</code>)\n\n"
+        "<b>2. Multi-Timeframe Strategy Watches</b>\n"
+        "• <code>/watch &lt;SYMBOL&gt; &lt;1|2|3&gt;</code> — Track HTF rejection -&gt; LTF BOS\n"
+        "  <code>1</code>: 1W / 1D · <code>2</code>: 1D / 4H · <code>3</code>: 4H / 30m\n"
+        "• <code>/watches</code> — Show active strategy watches and current state\n"
+        "• <code>/unwatch &lt;ID&gt;</code> — Stop and remove a strategy watch\n\n"
+        "<b>3. One-Shot BOS Monitors (Auto-Remove)</b>\n"
+        "• <code>/bos &lt;SYMBOL&gt; &lt;TF&gt; [bullish|bearish|any]</code>\n"
+        "  <i>Example:</i> <code>/bos EURUSD 30m bearish</code>\n"
+        "• <code>/unbos &lt;ID&gt;</code> — Cancel a pending BOS monitor\n\n"
+        "<b>4. Natural Language Prompts</b>\n"
+        "• Alert: <code>alert me when gold closes below 3715 on 30m once</code>\n"
+        "• BOS monitor: <code>monitor EURUSD 30min bearish BOS</code>"
     )
+
+def format_strategy_watch_added(
+    symbol: str,
+    htf: str,
+    ltf: str,
+    watch_id: int | None = None,
+) -> str:
+    """Format confirmation after adding a strategy watch."""
+    id_suffix = f" · <code>#{watch_id}</code>" if watch_id is not None else ""
+    return (
+        f"🎯 <b>Strategy Watch Added</b>{id_suffix}\n"
+        f"• <b>Asset:</b> <code>{html.escape(symbol)}</code>\n"
+        f"• <b>HTF:</b> <code>{html.escape(htf.upper())}</code> (Rejection + Trend)\n"
+        f"• <b>LTF:</b> <code>{html.escape(ltf.upper())}</code> (BOS Confirmation)"
+    )
+
+
+def format_strategy_watches_list(watches: Sequence[Mapping[str, Any]]) -> str:
+    """Format active strategy watches for /watches output."""
+    if not watches:
+        return "📭 <b>No active strategy scans.</b>\nUse <code>/watch</code> to start one."
+
+    lines = [f"🔭 <b>Active Strategy Watches ({len(watches)})</b>\n"]
+    for w in watches:
+        raw_status = str(w["status"] or "")
+        status = raw_status.replace("_", " ")
+        raw_trend = w["htf_trend"] if "htf_trend" in w.keys() else None
+        trend = f" ({html.escape(str(raw_trend).upper())})" if raw_trend else ""
+        lines.append(
+            f"<code>#{w['id']}</code> <b>{html.escape(str(w['symbol']))}</b> | "
+            f"<code>{html.escape(str(w['htf_tf']).upper())}/{html.escape(str(w['ltf_tf']).upper())}</code>\n"
+            f"• Status: <code>{html.escape(status)}</code>{trend}"
+        )
+    return "\n".join(lines)
 
 
 def format_rule_armed(rule: PriceRule) -> str:
@@ -126,3 +175,20 @@ def format_triggered_alert(
         f"<b>Time (UTC):</b> <code>{ts_utc.strftime('%Y-%m-%d %H:%M')}</code>\n"
         f"<b>Status:</b> {html.escape(lifecycle_note)}"
     )
+    
+# In telegram_ui/formatters.py
+def format_bos_monitor_added(
+    monitor_id: int,
+    symbol: str,
+    timeframe: str,
+    direction: str,
+) -> str:
+    """Format confirmation for a one-shot BOS monitor."""
+    return (
+        f"📡 <b>BOS Monitor Armed</b> · <code>#{monitor_id}</code>\n"
+        f"• <b>Asset:</b> <code>{html.escape(symbol)}</code>\n"
+        f"• <b>Timeframe:</b> <code>{html.escape(timeframe.upper())}</code>\n"
+        f"• <b>Direction:</b> <code>{html.escape(direction.upper())}</code>\n"
+        f"• <b>Lifecycle:</b> <i>Auto-removes after first BOS</i>"
+    )
+    

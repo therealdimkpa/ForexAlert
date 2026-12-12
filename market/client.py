@@ -33,7 +33,7 @@ _COMMON_ALIASES: dict[str, str] = {
     "SP500": "^GSPC",
     "S&P500": "^GSPC",
     "US500": "^GSPC",
-    "NASDAQ": "^IXIC",
+    "NASDAQ": "^NDX",
     "US100": "^NDX",
     "DOW": "^DJI",
     "US30": "^DJI",

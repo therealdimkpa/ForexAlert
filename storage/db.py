@@ -1,6 +1,7 @@
 """SQLite storage layer for persisting price alert rules and runtime evaluation state."""
 
-# Standard library imports for SQLite access, UTC timestamps, filesystem paths, and domain rule model.
+from __future__ import annotations
+
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,19 +30,17 @@ def _parse_iso_dt(value: str | None) -> datetime | None:
     if not value:
         return None
     dt = datetime.fromisoformat(value)
-    # Attach UTC if a legacy or naive timestamp lacks offset info.
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
 
 
 class AlertDatabase:
-    """SQLite persistence for price alert rules and runtime alert state."""
+    """SQLite persistence for price alert rules and multi-timeframe strategy watches."""
 
     def __init__(self, db_path: str) -> None:
         """Initialize the database file directory and ensure required tables exist."""
         self.db_path = db_path
-        # Create parent directories (e.g., data/) automatically if they do not exist yet.
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
@@ -66,9 +65,39 @@ class AlertDatabase:
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE price_rules ADD COLUMN {col_name} {col_def}")
 
+    # Methods on AlertDatabase:
+    def has_sent_universe_signal(self, dedup_key: str) -> bool:
+        """Return True if this exact universe signal event has already been dispatched."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sent_universe_signals WHERE dedup_key = ?",
+                (dedup_key,),
+            ).fetchone()
+            return row is not None
+
+    def mark_universe_signal_sent(
+        self,
+        dedup_key: str,
+        symbol: str,
+        htf_tf: str,
+        ltf_tf: str,
+        direction: str,
+        signal_ts: str,
+    ) -> None:
+        """Record a dispatched universe signal so restarts do not resend it."""
+        sent_at = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO sent_universe_signals (
+                    dedup_key, symbol, htf_tf, ltf_tf, direction, signal_ts, sent_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (dedup_key, symbol, htf_tf, ltf_tf, direction, signal_ts, sent_at),
+            )
+
     def _init_schema(self) -> None:
-        """Create the price_rules table and enforce column constraints if absent."""
-        # Using `with conn:` commits transactions automatically on normal exit and rolls back on error.
+        """Create required tables and enforce column constraints if absent."""
         with self._connect() as conn:
             conn.execute(
                 """
@@ -90,7 +119,144 @@ class AlertDatabase:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS strategy_watches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    htf_tf TEXT NOT NULL,
+                    ltf_tf TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('PENDING_REJECTION', 'WAITING_FOR_BOS')),
+                    htf_trend TEXT,
+                    rejection_time TEXT,
+                    rejection_direction TEXT,
+                    last_scanned_at TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             self._ensure_columns(conn)
+            # Inside AlertDatabase._init_schema()
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bos_monitors (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    timeframe TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('bullish', 'bearish', 'any')),
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                # Inside AlertDatabase schema initialization (e.g., _init_db / CREATE TABLE IF NOT EXISTS block):
+                """
+                CREATE TABLE IF NOT EXISTS sent_universe_signals (
+                    dedup_key TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    htf_tf TEXT NOT NULL,
+                    ltf_tf TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    signal_ts TEXT NOT NULL,
+                    sent_at TEXT NOT NULL
+                )
+                """
+            )
+
+
+    def add_bos_monitor(self, symbol: str, timeframe: str, direction: str = "any") -> int:
+        """Insert a one-shot BOS monitor and return its ID."""
+        norm_symbol = symbol.strip().upper()
+        norm_tf = timeframe.strip().lower()
+        norm_dir = direction.strip().lower()
+        if norm_dir not in ("bullish", "bearish", "any"):
+            norm_dir = "any"
+        created_at = _utc_now_iso()
+
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO bos_monitors (symbol, timeframe, direction, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (norm_symbol, norm_tf, norm_dir, created_at),
+            )
+            return int(cursor.lastrowid)
+
+
+    def list_bos_monitors(self) -> list[sqlite3.Row]:
+        """Return all active BOS monitors ordered by ID."""
+        with self._connect() as conn:
+            return conn.execute("SELECT * FROM bos_monitors ORDER BY id ASC").fetchall()
+
+
+    def delete_bos_monitor(self, monitor_id: int) -> bool:
+        """Delete a BOS monitor by ID; return True if a row was removed."""
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM bos_monitors WHERE id = ?", (int(monitor_id),))
+            return cursor.rowcount > 0
+            
+
+    def add_strategy_watch(self, symbol: str, htf_tf: str, ltf_tf: str) -> int:
+        """Add a new strategy watch or return the existing watch ID for the same pair."""
+        norm_symbol = symbol.strip().upper()
+        norm_htf = htf_tf.strip().lower()
+        norm_ltf = ltf_tf.strip().lower()
+        created_at = _utc_now_iso()
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                """
+                SELECT id FROM strategy_watches
+                WHERE symbol = ? AND htf_tf = ? AND ltf_tf = ?
+                ORDER BY id ASC LIMIT 1
+                """,
+                (norm_symbol, norm_htf, norm_ltf),
+            ).fetchone()
+            if existing is not None:
+                return int(existing["id"])
+
+            cursor = conn.execute(
+                """
+                INSERT INTO strategy_watches (symbol, htf_tf, ltf_tf, status, created_at)
+                VALUES (?, ?, ?, 'PENDING_REJECTION', ?)
+                """,
+                (norm_symbol, norm_htf, norm_ltf, created_at),
+            )
+            return int(cursor.lastrowid)
+
+    def list_strategy_watches(self) -> list[sqlite3.Row]:
+        """List all active strategy watches ordered by ID."""
+        with self._connect() as conn:
+            return conn.execute("SELECT * FROM strategy_watches ORDER BY id ASC").fetchall()
+
+    def update_strategy_status(
+        self,
+        watch_id: int,
+        status: str,
+        htf_trend: str | None = None,
+        rejection_time: datetime | None = None,
+        rejection_direction: str | None = None,
+    ) -> None:
+        """Update the status and tracking state of a strategy watch."""
+        rejection_ts = _to_utc_iso(rejection_time)
+        now_ts = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE strategy_watches
+                SET status = ?, htf_trend = ?, rejection_time = ?,
+                    rejection_direction = ?, last_scanned_at = ?
+                WHERE id = ?
+                """,
+                (status, htf_trend, rejection_ts, rejection_direction, now_ts, int(watch_id)),
+            )
+
+    def delete_strategy_watch(self, watch_id: int) -> bool:
+        """Remove a strategy watch by ID."""
+        with self._connect() as conn:
+            cursor = conn.execute("DELETE FROM strategy_watches WHERE id = ?", (int(watch_id),))
+            return cursor.rowcount > 0
 
     def add_rule(
         self,
@@ -104,7 +270,6 @@ class AlertDatabase:
         close_only: bool = False,
     ) -> PriceRule:
         """Insert a new enabled price rule into SQLite and return it as a PriceRule."""
-        # Normalize strings so stored values match evaluator expectations consistently.
         normalized_symbol = symbol.strip().upper()
         normalized_dir = direction.strip().lower()
         normalized_prior = require_prior_side.strip().lower() if require_prior_side else None
@@ -134,7 +299,6 @@ class AlertDatabase:
                     created_at,
                 ),
             )
-            # Retrieve the auto-generated primary key assigned to the new row.
             rule_id = int(cursor.lastrowid)
 
         return PriceRule(
@@ -163,7 +327,6 @@ class AlertDatabase:
         with self._connect() as conn:
             rows = conn.execute(query, params).fetchall()
 
-        # Rehydrate each SQLite row into a PriceRule plus runtime state used by the scanner/evaluator.
         results: list[tuple[PriceRule, float | None, datetime | None, datetime | None]] = []
         for row in rows:
             keys = set(row.keys())
@@ -213,36 +376,32 @@ class AlertDatabase:
         rule_id: int,
         price: float,
         one_shot: bool,
-                triggered_at: datetime | None = None,
-                closed_bar_at: datetime | None = None,
-            ) -> None:
-                """Record when an alert fired, update last_price, and disable one-shot rules."""
-                # Normalize to timezone-aware UTC before serializing to ISO format.
-                dt = triggered_at or datetime.now(timezone.utc)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                ts = dt.isoformat()
-                bar_ts = _to_utc_iso(closed_bar_at)
+        triggered_at: datetime | None = None,
+        closed_bar_at: datetime | None = None,
+    ) -> None:
+        """Record when an alert fired, update last_price, and disable one-shot rules."""
+        ts = _to_utc_iso(triggered_at) or _utc_now_iso()
+        bar_ts = _to_utc_iso(closed_bar_at)
+        disable_flag = 1 if one_shot else 0
 
-                with self._connect() as conn:
-                    # One-shot rules automatically turn off (`enabled = 0`) after their first alert.
-                    if one_shot:
-                        conn.execute(
-                            """
-                            UPDATE price_rules
-                            SET last_price = ?, last_alert_at = ?, enabled = 0,
-                                last_closed_bar_at = COALESCE(?, last_closed_bar_at)
-                            WHERE id = ?
-                            """,
-                            (float(price), ts, bar_ts, int(rule_id)),
-                        )
-                    else:
-                        conn.execute(
-                            """
-                            UPDATE price_rules
-                            SET last_price = ?, last_alert_at = ?,
-                                last_closed_bar_at = COALESCE(?, last_closed_bar_at)
-                            WHERE id = ?
-                            """,
-                            (float(price), ts, bar_ts, int(rule_id)),
-                        )        
+        with self._connect() as conn:
+            if one_shot:
+                conn.execute(
+                    """
+                    UPDATE price_rules
+                    SET last_price = ?, last_alert_at = ?, enabled = ?,
+                        last_closed_bar_at = COALESCE(?, last_closed_bar_at)
+                    WHERE id = ?
+                    """,
+                    (float(price), ts, disable_flag, bar_ts, int(rule_id)),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE price_rules
+                    SET last_price = ?, last_alert_at = ?,
+                        last_closed_bar_at = COALESCE(?, last_closed_bar_at)
+                    WHERE id = ?
+                    """,
+                    (float(price), ts, bar_ts, int(rule_id)),
+                )
