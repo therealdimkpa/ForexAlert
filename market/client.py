@@ -9,6 +9,41 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import yfinance as yf
 
+_COMMON_ALIASES: dict[str, str] = {
+    # Precious metals & commodities (COMEX / NYMEX futures on yfinance)
+    "GOLD": "GC=F",
+    "XAU": "GC=F",
+    "XAUUSD": "GC=F",
+    "XAU/USD": "GC=F",
+    "SILVER": "SI=F",
+    "XAG": "SI=F",
+    "XAGUSD": "SI=F",
+    "XAG/USD": "SI=F",
+    "OIL": "CL=F",
+    "CRUDE": "CL=F",
+    "WTI": "CL=F",
+    "CRUDE OIL": "CL=F",
+    "BRENT": "BZ=F",
+    "NATGAS": "NG=F",
+    "NATURAL GAS": "NG=F",
+    "COPPER": "HG=F",
+    "PLATINUM": "PL=F",
+    "PALLADIUM": "PA=F",
+    # Common indices
+    "SP500": "^GSPC",
+    "S&P500": "^GSPC",
+    "US500": "^GSPC",
+    "NASDAQ": "^IXIC",
+    "US100": "^NDX",
+    "DOW": "^DJI",
+    "US30": "^DJI",
+    "DXY": "DX-Y.NYB",
+    # Crypto aliases
+    "BITCOIN": "BTC-USD",
+    "ETHEREUM": "ETH-USD",
+    "SOLANA": "SOL-USD",
+}
+
 _TF_DELTAS = {
     "15m": timedelta(minutes=15),
     "30m": timedelta(minutes=30),
@@ -42,6 +77,10 @@ def normalize_symbol(symbol: str) -> str:
     cleaned = symbol.strip().upper()
     if not cleaned:
         raise MarketDataError("Symbol cannot be empty.")
+
+    # Resolve common names/aliases (e.g., GOLD -> GC=F, SILVER -> SI=F) first.
+    if cleaned in _COMMON_ALIASES:
+        return _COMMON_ALIASES[cleaned]
 
     # Treat Yahoo Finance suffixed symbols (e.g., GC=F for Gold, EURUSD=X) and -USD pairs
     # as already normalized when '=' is the second-to-last character or '-USD' is at the end.
@@ -86,7 +125,6 @@ def normalize_symbol(symbol: str) -> str:
 
     # Fall back to the cleaned string for equities/ETFs/indices that yfinance accepts directly.
     return cleaned
-
 
 def _normalize_candles(raw_df: pd.DataFrame) -> pd.DataFrame:
     """Standardize column names, drop invalid OHLC rows, align index to UTC, and sort by time."""

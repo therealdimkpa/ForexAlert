@@ -1,63 +1,142 @@
 """Telegram command handlers for managing price alert rules and checking spot prices."""
 
 # Standard library and Telegram Bot API imports.
-import html
 import logging
-from datetime import datetime, timezone
+import re
 
 from telegram import Update
 from telegram.ext import ContextTypes  # type: ignore[import-not-found]
 
-# Application settings, market snapshot client, and SQLite rule persistence.
+# Application settings, market snapshot client, SQLite persistence, and HTML formatters.
 from config import settings
 from market.client import MarketDataError, fetch_snapshot_async
 from storage.db import AlertDatabase
+from telegram_ui.formatters import (
+    format_error,
+    format_help,
+    format_rule_armed,
+    format_rules_list,
+    format_spot_price,
+    format_triggered_alert,
+)
+
+# Re-export format_triggered_alert so scanner/existing callers importing from handlers still work.
+__all__ = ["format_triggered_alert", "make_handlers", "parse_natural_alert"]
 
 # Module-level logger for unexpected errors in command handlers.
 logger = logging.getLogger(__name__)
 
+_TF_ALIASES: dict[str, str] = {
+    "15m": "15m",
+    "15min": "15m",
+    "15mins": "15m",
+    "30m": "30m",
+    "30min": "30m",
+    "30mins": "30m",
+    "1h": "1h",
+    "1hr": "1h",
+    "1hour": "1h",
+    "4h": "4h",
+    "4hr": "4h",
+    "4hours": "4h",
+    "1d": "1d",
+    "1day": "1d",
+    "daily": "1d",
+}
 
-def fmt_price(value: float) -> str:
-    """Format prices cleanly across FX, crypto, and commodities."""
-    if abs(value) >= 100:
-        return f"{value:,.2f}"
-    if abs(value) >= 1:
-        return f"{value:,.4f}"
-    return f"{value:,.6f}"
-
-
-def format_triggered_alert(
-    *,
-    rule_id: int,
-    symbol: str,
-    direction: str,
-    target_price: float,
-    observed_price: float,
-    timeframe: str | None = None,
-    close_only: bool = False,
-    candle_close_utc: datetime | None = None,
-    auto_deleted: bool = True,
-) -> str:
-    """Build a clean HTML Telegram alert message."""
-    arrow = "📈" if direction == "above" else "📉"
-    cond_label = f"{timeframe.upper()} Candle Close" if (close_only and timeframe) else "Spot Price"
-    ts_utc = (candle_close_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    lifecycle_note = "🗑 Auto-removed after trigger" if auto_deleted else "🔁 Active"
-
-    return (
-        f"{arrow} <b>ALERT TRIGGERED</b> · <code>#{rule_id}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"<b>Asset:</b> <code>{html.escape(symbol)}</code>\n"
-        f"<b>Condition:</b> {html.escape(direction.upper())} <b>{fmt_price(target_price)}</b> ({html.escape(cond_label)})\n"
-        f"<b>Trigger Price:</b> <b>{fmt_price(observed_price)}</b>\n"
-        f"<b>Time (UTC):</b> <code>{ts_utc.strftime('%Y-%m-%d %H:%M')}</code>\n"
-        f"<b>Status:</b> {html.escape(lifecycle_note)}"
-    )
+_ALIAS_PATTERN = re.compile(
+    r"\b(crude oil|natural gas|gold|silver|oil|crude|wti|brent|copper|platinum|palladium|"
+    r"bitcoin|ethereum|solana|xau/usd|xauusd|xag/usd|xagusd|xau|xag|dxy|us30|us100|us500|sp500|nasdaq|dow)\b",
+    re.IGNORECASE,
+)
+_PAIR_OR_TICKER_PATTERN = re.compile(
+    r"\b([A-Za-z0-9]{2,10}(?:[=/_-][A-Za-z0-9]{2,6})?)\b"
+)
+_TF_PATTERN = re.compile(
+    r"\b(15m|15mins?|30m|30mins?|1h|1hr|1hour|4h|4hr|4hours|1d|1day|daily)\b",
+    re.IGNORECASE,
+)
+_TF_NUMBER_PATTERN = re.compile(
+    r"(?<!\w)(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)(?=(?:mins?|hrs?|hours?|days?|[mhd])\b)",
+    re.IGNORECASE,
+)
+_PRICE_PATTERN = re.compile(r"(?<!\w)(\d{1,3}(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?)(?!\w)")
 
 
-def _format_error(message: str) -> str:
-    """Format user-facing error or validation feedback in HTML."""
-    return f"⚠️ <b>Error:</b> {html.escape(message)}"
+def _normalize_timeframe(token: str) -> str | None:
+    """Normalize timeframe strings like '30min', '4hr', or 'tf=4h' into '15m'|'30m'|'1h'|'4h'|'1d'."""
+    cleaned = token.strip().lower()
+    if cleaned.startswith("tf="):
+        cleaned = cleaned.split("=", 1)[1]
+    return _TF_ALIASES.get(cleaned)
+
+
+def parse_natural_alert(text: str) -> dict[str, object] | None:
+    """Parse natural-language alert requests; return None if no clear price/direction is found."""
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    lower = cleaned.lower()
+
+    # Determine direction
+    if re.search(r"\b(below|under)\b", lower):
+        direction = "below"
+    elif re.search(r"\b(above|over)\b", lower):
+        direction = "above"
+    else:
+        return None
+
+    # Extract asset name/alias first, then fallback to ticker/pair token
+    alias_match = _ALIAS_PATTERN.search(cleaned)
+    if alias_match:
+        raw_symbol = alias_match.group(1).upper()
+    else:
+        stop_words = {
+            "ALERT", "ME", "WHEN", "AT", "ON", "THE", "A", "AN", "IS", "CLOSES",
+            "CLOSE", "CLOSING", "CANDLE", "BAR", "ABOVE", "BELOW", "OVER", "UNDER",
+            "ONCE", "ONE-SHOT", "ONESHOT", "PRIOR", "COOLDOWN", "FOR", "TO", "PRICE",
+            "MARKET", "DAILY",
+        }
+        candidates = [
+            m.group(1).upper()
+            for m in _PAIR_OR_TICKER_PATTERN.finditer(cleaned)
+            if m.group(1).upper() not in stop_words
+            and not re.fullmatch(r"\d+(?:mins?|hrs?|hours?|days?|[mhd])", m.group(1), re.I)
+        ]
+        if not candidates:
+            return None
+        raw_symbol = candidates[0]
+
+    # Mask timeframe tokens like "4h" or "30min" so they are not mistaken for prices.
+    without_tf_nums = _TF_NUMBER_PATTERN.sub(" ", cleaned)
+    prices = [float(m.group(1).replace(",", "")) for m in _PRICE_PATTERN.finditer(without_tf_nums)]
+    if not prices:
+        return None
+    target_price = prices[-1]
+    if target_price <= 0:
+        return None
+
+    tf_match = _TF_PATTERN.search(lower)
+    timeframe = _normalize_timeframe(tf_match.group(1)) if tf_match else None
+    close_only = bool(re.search(r"\b(close|closes|closing)\b", lower))
+    if close_only and timeframe is None:
+        timeframe = "1h"
+
+    one_shot = bool(re.search(r"\b(once|one-shot|oneshot)\b", lower))
+
+    prior_match = re.search(r"\bprior[=\s]+(above|below)\b", lower)
+    require_prior_side = prior_match.group(1) if prior_match else None
+
+    return {
+        "symbol": raw_symbol,
+        "direction": direction,
+        "target_price": target_price,
+        "timeframe": timeframe,
+        "close_only": close_only,
+        "one_shot": one_shot,
+        "require_prior_side": require_prior_side,
+    }
 
 
 def _is_authorized(update: Update) -> bool:
@@ -72,16 +151,18 @@ async def _reject_unauthorized(update: Update) -> None:
     """Send a standard HTML rejection reply when an unauthorized user invokes a command."""
     if update.effective_message:
         await update.effective_message.reply_text(
-            _format_error("You are not authorized to manage alert rules."),
+            format_error("You are not authorized to manage alert rules."),
             parse_mode="HTML",
         )
 
 
-def _parse_add_args(args: list[str]) -> tuple[str, str, float, str | None, int, bool]:
-    """Parse '/add EUR/USD above 1.1000 prior=below cooldown=60 once'."""
+def _parse_add_args(
+    args: list[str],
+) -> tuple[str, str, float, str | None, int, bool, str | None, bool]:
+    """Parse '/add GOLD below 3715 at 30min close' or '/add EUR/USD above 1.1000 prior=below cooldown=60 once'."""
     if len(args) < 3:
         raise ValueError(
-            "Usage: /add <SYMBOL> <above|below> <PRICE> [prior=below|above] [cooldown=MIN] [once]"
+            "Usage: /add <SYMBOL> <above|below> <PRICE> [at <TF> close] [prior=below|above] [cooldown=MIN] [once]"
         )
 
     symbol = args[0].strip().upper()
@@ -90,7 +171,7 @@ def _parse_add_args(args: list[str]) -> tuple[str, str, float, str | None, int, 
         raise ValueError("Direction must be 'above' or 'below'.")
 
     try:
-        target_price = float(args[2])
+        target_price = float(args[2].replace(",", ""))
     except ValueError as exc:
         raise ValueError(f"Invalid target price: {args[2]!r}") from exc
     if target_price <= 0:
@@ -99,11 +180,22 @@ def _parse_add_args(args: list[str]) -> tuple[str, str, float, str | None, int, 
     require_prior_side: str | None = None
     cooldown_minutes = 60
     one_shot = False
+    timeframe: str | None = None
+    close_only = False
+
+    # Ignore natural filler words when typed inside /add.
+    filler_words = {"at", "on", "the", "candle", "bar"}
 
     for token in args[3:]:
         part = token.strip().lower()
+        if part in filler_words:
+            continue
         if part == "once":
             one_shot = True
+        elif part in ("close", "closes", "closing"):
+            close_only = True
+        elif _normalize_timeframe(part) is not None:
+            timeframe = _normalize_timeframe(part)
         elif part.startswith("prior="):
             side = part.split("=", 1)[1]
             if side not in ("above", "below"):
@@ -120,7 +212,19 @@ def _parse_add_args(args: list[str]) -> tuple[str, str, float, str | None, int, 
         else:
             raise ValueError(f"Unknown option: {token!r}")
 
-    return symbol, direction, target_price, require_prior_side, cooldown_minutes, one_shot
+    if close_only and timeframe is None:
+        timeframe = "1h"
+
+    return (
+        symbol,
+        direction,
+        target_price,
+        require_prior_side,
+        cooldown_minutes,
+        one_shot,
+        timeframe,
+        close_only,
+    )
 
 
 def make_handlers(db: AlertDatabase):
@@ -134,15 +238,7 @@ def make_handlers(db: AlertDatabase):
         if not update.effective_message:
             return
 
-        msg = (
-            "🤖 <b>Price Alert Bot Commands</b>\n"
-            "━━━━━━━━━━━━━━━━━━━━\n"
-            "• <code>/add &lt;SYMBOL&gt; &lt;above|below&gt; &lt;PRICE&gt; [prior=below|above] [cooldown=MIN] [once]</code>\n"
-            "• <code>/list</code> — Show all alert rules\n"
-            "• <code>/del &lt;ID&gt;</code> — Delete a rule by ID\n"
-            "• <code>/price &lt;SYMBOL&gt;</code> — Check latest market quote"
-        )
-        await update.effective_message.reply_text(msg, parse_mode="HTML")
+        await update.effective_message.reply_text(format_help(), parse_mode="HTML")
 
     async def add_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Validate arguments, insert a new alert rule into SQLite, and confirm creation."""
@@ -153,9 +249,16 @@ def make_handlers(db: AlertDatabase):
             return
 
         try:
-            symbol, direction, target_price, prior_side, cooldown, one_shot = _parse_add_args(
-                context.args or []
-            )
+            (
+                symbol,
+                direction,
+                target_price,
+                prior_side,
+                cooldown,
+                one_shot,
+                timeframe,
+                close_only,
+            ) = _parse_add_args(context.args or [])
             rule = db.add_rule(
                 symbol=symbol,
                 direction=direction,
@@ -163,20 +266,14 @@ def make_handlers(db: AlertDatabase):
                 require_prior_side=prior_side,
                 cooldown_minutes=cooldown,
                 one_shot=one_shot,
+                timeframe=timeframe,
+                close_only=close_only,
             )
         except ValueError as exc:
-            await update.effective_message.reply_text(_format_error(str(exc)), parse_mode="HTML")
+            await update.effective_message.reply_text(format_error(str(exc)), parse_mode="HTML")
             return
 
-        mode_text = "One-shot (auto-delete)" if rule.one_shot else f"Cooldown {rule.cooldown_minutes}m"
-        prior_text = f"\n• <b>Prior Side:</b> <code>{html.escape(rule.require_prior_side)}</code>" if rule.require_prior_side else ""
-        msg = (
-            f"✅ <b>Alert Armed</b> · <code>#{rule.rule_id}</code>\n"
-            f"• <b>Asset:</b> <code>{html.escape(rule.symbol)}</code>\n"
-            f"• <b>Target:</b> {html.escape(rule.direction.upper())} <b>{fmt_price(rule.target_price)}</b>\n"
-            f"• <b>Mode:</b> {html.escape(mode_text)}{prior_text}"
-        )
-        await update.effective_message.reply_text(msg, parse_mode="HTML")
+        await update.effective_message.reply_text(format_rule_armed(rule), parse_mode="HTML")
 
     async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """List all stored rules (both enabled and disabled) along with their latest price."""
@@ -187,26 +284,7 @@ def make_handlers(db: AlertDatabase):
             return
 
         rows = db.list_rules(only_enabled=False)
-        if not rows:
-            await update.effective_message.reply_text(
-                "📭 <b>No price rules configured yet.</b>\nUse <code>/add</code> to create one.",
-                parse_mode="HTML",
-            )
-            return
-
-        lines = [f"📋 <b>Configured Price Rules ({len(rows)})</b>\n"]
-        for rule, last_price, _ in rows:
-            status_badge = "🟢 ON" if rule.enabled else "⏸ OFF"
-            last_str = fmt_price(last_price) if last_price is not None else "n/a"
-            prior_str = f" · <i>prior={html.escape(rule.require_prior_side)}</i>" if rule.require_prior_side else ""
-            mode_str = " · <i>once</i>" if rule.one_shot else f" · <i>cd={rule.cooldown_minutes}m</i>"
-            lines.append(
-                f"<code>#{rule.rule_id}</code> {status_badge} <b>{html.escape(rule.symbol)}</b> "
-                f"{html.escape(rule.direction.upper())} <b>{fmt_price(rule.target_price)}</b>"
-                f"{prior_str}{mode_str} | Last: <code>{last_str}</code>"
-            )
-
-        await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+        await update.effective_message.reply_text(format_rules_list(rows), parse_mode="HTML")
 
     async def del_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Delete a rule by numeric ID and report whether it existed."""
@@ -219,7 +297,7 @@ def make_handlers(db: AlertDatabase):
         args = context.args or []
         if len(args) != 1:
             await update.effective_message.reply_text(
-                _format_error("Usage: /del <RULE_ID>"),
+                format_error("Usage: /del <RULE_ID>"),
                 parse_mode="HTML",
             )
             return
@@ -228,7 +306,7 @@ def make_handlers(db: AlertDatabase):
             rule_id = int(args[0])
         except ValueError:
             await update.effective_message.reply_text(
-                _format_error("Rule ID must be a number."),
+                format_error("Rule ID must be a number."),
                 parse_mode="HTML",
             )
             return
@@ -241,7 +319,7 @@ def make_handlers(db: AlertDatabase):
             )
         else:
             await update.effective_message.reply_text(
-                _format_error(f"Rule #{rule_id} not found."),
+                format_error(f"Rule #{rule_id} not found."),
                 parse_mode="HTML",
             )
 
@@ -256,7 +334,7 @@ def make_handlers(db: AlertDatabase):
         args = context.args or []
         if len(args) != 1:
             await update.effective_message.reply_text(
-                _format_error("Usage: /price <SYMBOL> (e.g., /price BTC/USD or /price GC=F)"),
+                format_error("Usage: /price <SYMBOL> (e.g., /price BTC/USD or /price GC=F)"),
                 parse_mode="HTML",
             )
             return
@@ -266,25 +344,50 @@ def make_handlers(db: AlertDatabase):
             snapshot = await fetch_snapshot_async(raw_symbol)
         except MarketDataError as exc:
             await update.effective_message.reply_text(
-                _format_error(f"Could not fetch price for {raw_symbol}: {exc}"),
+                format_error(f"Could not fetch price for {raw_symbol}: {exc}"),
                 parse_mode="HTML",
             )
             return
         except Exception:
             logger.exception("Unexpected error in /price for %s", raw_symbol)
             await update.effective_message.reply_text(
-                _format_error(f"Unexpected error fetching price for {raw_symbol}."),
+                format_error(f"Unexpected error fetching price for {raw_symbol}."),
                 parse_mode="HTML",
             )
             return
 
-        fetched_utc = snapshot.fetched_at.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        msg = (
-            f"💹 <b>{html.escape(snapshot.symbol)}</b> (<code>{html.escape(snapshot.yf_symbol)}</code>) — "
-            f"<b>{fmt_price(snapshot.latest_price)}</b>\n"
-            f"🕒 <i>{html.escape(snapshot.interval)} · {fetched_utc} UTC</i>"
+        msg = format_spot_price(
+            symbol=snapshot.symbol,
+            yf_symbol=snapshot.yf_symbol,
+            price=snapshot.latest_price,
+            interval=snapshot.interval,
+            fetched_at=snapshot.fetched_at,
         )
         await update.effective_message.reply_text(msg, parse_mode="HTML")
+
+    async def natural_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Handle plain-text natural-language price alert prompts."""
+        if not update.effective_message or not update.effective_message.text:
+            return
+        if not _is_authorized(update):
+            await _reject_unauthorized(update)
+            return
+
+        parsed = parse_natural_alert(update.effective_message.text)
+        if not parsed:
+            return
+
+        rule = db.add_rule(
+            symbol=str(parsed["symbol"]),
+            direction=str(parsed["direction"]),
+            target_price=float(parsed["target_price"]),
+            require_prior_side=parsed["require_prior_side"] if isinstance(parsed["require_prior_side"], str) else None,
+            one_shot=bool(parsed["one_shot"]),
+            timeframe=parsed["timeframe"] if isinstance(parsed["timeframe"], str) else None,
+            close_only=bool(parsed["close_only"]),
+        )
+
+        await update.effective_message.reply_text(format_rule_armed(rule), parse_mode="HTML")
 
     return {
         "start": start_cmd,
@@ -292,4 +395,5 @@ def make_handlers(db: AlertDatabase):
         "list": list_cmd,
         "del": del_cmd,
         "price": price_cmd,
+        "natural": natural_cmd,
     }

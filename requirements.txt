@@ -5,3 +5,4 @@ pandas
 numpy
 smartmoneyconcepts>=0.0.20
 yfinance>=0.2.50
+matplotlib>=3.7.2
